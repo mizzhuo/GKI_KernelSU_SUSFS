@@ -1,3 +1,5 @@
+# 基于 zzh 原版 build.yml（a3a59772）增量修改；参考 mizzhuo run 41984111757 / 065e57d3。
+# 保留原 workflow_call、功能开关、自定义构建时间、缓存/重试、Boot 与 AnyKernel3 打包上传。
 name: 内核构建流程
 
 permissions:
@@ -41,21 +43,18 @@ on:
       build_time:
         required: false
         type: string
-        default: "Sun Dec 01 08:10:00 UTC 2024"
+        default: "Tue Jul 06 08:00:00 UTC 2027"
 
       # ==================== 功能开关 ====================
       use_zram:
         required: true
         type: boolean
-        default: true
       use_bbg:
         required: true
         type: boolean
-        default: true
       use_kpm:
         required: true
         type: string
-        default: "disabled (关闭)"
       use_rekernel:
         required: false
         type: boolean
@@ -79,7 +78,6 @@ on:
       enable_susfs:
         required: true
         type: boolean
-        default: true
       supp_op:
         required: false
         type: boolean
@@ -93,6 +91,11 @@ on:
         type: string
         default: "上传全部"
       droidspaces_ntsync:
+        required: false
+        type: boolean
+        default: false
+
+      use_fnos:
         required: false
         type: boolean
         default: false
@@ -130,9 +133,18 @@ jobs:
           echo "SUSFS 集成补丁导出: ${{ inputs.export_susfs_patches }}"
           echo "Droidspaces   : ${{ inputs.droidspaces }}"
           echo "NTSync        : ${{ inputs.droidspaces_ntsync }}"
+          echo "fnOS ARM64    : ${{ inputs.use_fnos }}"
           echo "产物上传模式  : ${{ inputs.artifact_upload_mode }}"
           echo "Stock Config  : 自动检测 config/stock_defconfig"
           echo "========================================"
+
+      - name: 核对 fnOS 适配目标
+        if: inputs.use_fnos
+        run: |
+          set -euo pipefail
+          [[ "${{ inputs.kernel_version }}" == "6.6" && "${{ inputs.sub_level }}" == "118" && "${{ inputs.droidspaces }}" == "345" ]] || {
+            echo "::error::本次 fnOS 适配针对 6.6.118 + Droidspaces 345；构建其他目标时请关闭 fnOS 选项。"; exit 1;
+          }
 
       - name: 清理磁盘空间
         run: |
@@ -191,7 +203,7 @@ jobs:
         run: |
           CONFIG="${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}"
           KERNEL_ROOT="$GITHUB_WORKSPACE/$CONFIG"
-          mkdir -p "$KERNEL_ROOT"
+          mkdir -p "$KERNEL_ROOT" "$GITHUB_WORKSPACE/build-logs/droidspaces-fnos"
 
           LEGACY_SUKISU_CONFIG=""
           case "${{ inputs.ksu_variant }}" in
@@ -205,6 +217,7 @@ jobs:
 
           cat >> $GITHUB_ENV << EOF
           CONFIG=$CONFIG
+          REPORT_DIR=$GITHUB_WORKSPACE/build-logs/droidspaces-fnos
           KERNEL_ROOT=$KERNEL_ROOT
           LEGACY_SUKISU_CONFIG=$LEGACY_SUKISU_CONFIG
           DEFCONFIG=$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig
@@ -485,6 +498,22 @@ jobs:
           fi
           echo "ACTUAL_SUBLEVEL=$ACTUAL_SUBLEVEL" >> $GITHUB_ENV
           echo "实际子版本号: $ACTUAL_SUBLEVEL"
+
+      - name: 核对实际 6.6.118 源码并记录提交
+        if: inputs.droidspaces == '345' && inputs.kernel_version == '6.6' && inputs.sub_level == '118'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          text = Path('common/Makefile').read_text()
+          version = '.'.join(re.search(r'^' + key + r'\s*=\s*(\d+)\s*$', text, re.M)[1]
+                             for key in ('VERSION', 'PATCHLEVEL', 'SUBLEVEL'))
+          assert version == '6.6.118', f'实际同步源码不是 6.6.118: {version}'
+          PY
+          git -C common rev-parse HEAD > "$REPORT_DIR/common.commit"
+          "$REPO" manifest -r -o "$REPORT_DIR/manifest.xml"
 
       # 以同步后的实际 SUBLEVEL 判断，避免对已包含上游修复的 LTS 重复打补丁
       - name: 自动应用 CVE-2026-43499 rtmutex 修复链
@@ -902,8 +931,17 @@ jobs:
       - name: 克隆 Droidspaces 补丁仓库
         if: inputs.droidspaces != 'off'
         run: |
-          git clone --depth 1 https://github.com/ravindu644/Droidspaces-OSS.git /tmp/Droidspaces-OSS
-          echo "DROIDSPACES_PATCHES=/tmp/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI" >> $GITHUB_ENV
+          set -euo pipefail
+          git clone --no-checkout --depth 1 https://github.com/ravindu644/Droidspaces-OSS.git /tmp/Droidspaces-OSS
+          git -C /tmp/Droidspaces-OSS fetch --depth 1 origin 0fbda4015a33543162269fd229e08634934d2297
+          git -C /tmp/Droidspaces-OSS checkout --detach FETCH_HEAD
+          git clone --no-checkout --depth 1 https://github.com/Goldzxcbug/Droidspaces_Kernel_patch.git /tmp/Droidspaces_Kernel_patch
+          git -C /tmp/Droidspaces_Kernel_patch fetch --depth 1 origin dc0f76bedd790b7738e5695509297ee71ca4a2c2
+          git -C /tmp/Droidspaces_Kernel_patch checkout --detach FETCH_HEAD
+          echo "DROIDSPACES_PATCHES=/tmp/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI" >> "$GITHUB_ENV"
+          echo "GOLD_PATCHES=/tmp/Droidspaces_Kernel_patch" >> "$GITHUB_ENV"
+          git -C /tmp/Droidspaces-OSS rev-parse HEAD > "$REPORT_DIR/droidspaces.commit"
+          git -C /tmp/Droidspaces_Kernel_patch rev-parse HEAD > "$REPORT_DIR/gold.commit"
 
       - name: 备份基准 defconfig
         run: cp "$DEFCONFIG" "$DEFCONFIG.orig"
@@ -956,8 +994,37 @@ jobs:
               exit 0
               ;;
           esac
+          if [ "$KERNEL_VER" = "6.6" ] && [ "$ACTUAL_SUBLEVEL" = "118" ] && [ "$SLOT" = "345" ]; then
+          set -euo pipefail
+          python3 - <<'PY'
+          import difflib, os
+          from pathlib import Path
+          gold = Path(os.environ['GOLD_PATCHES']) / 'GKI/6.6/GKI-6.6-sysvipc_kabi_3_4_5.patch'
+          official = (Path(os.environ['DROIDSPACES_PATCHES']) /
+                      'below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_3_4_5.patch')
+          assert gold.read_bytes() == official.read_bytes(), '两个345补丁不再一致，停止重新核对'
+          p = Path('include/linux/sched.h')
+          old = p.read_text()
+          fields = '\tstruct sysv_sem\t\t\tsysvsem;\n\tstruct sysv_shm\t\t\tsysvshm;\n'
+          slots = ''.join(f'\tANDROID_KABI_RESERVE({n});\n' for n in (3,4,5))
+          assert old.count(fields) == 1 and old.count(slots) == 1
+          assert 'ANDROID_KABI_USE(1, struct task_dma_buf_info *dmabuf_info);' in old
+          new = old.replace(fields, ''.join('\t// ' + line.lstrip() for line in fields.splitlines(True)), 1)
+          new = new.replace(slots,
+              '#ifdef CONFIG_SYSVIPC\n\tANDROID_KABI_USE(3, struct sysv_sem sysvsem);\n'
+              '\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(4); ANDROID_KABI_RESERVE(5), struct sysv_shm sysvshm);\n'
+              '#else\n' + slots + '#endif\n', 1)
+          patch = ''.join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                             'a/include/linux/sched.h', 'b/include/linux/sched.h'))
+          (Path(os.environ['REPORT_DIR']) / 'sysvipc-345.patch').write_text(patch)
+          PY
+          git apply --check "$REPORT_DIR/sysvipc-345.patch"
+          git apply "$REPORT_DIR/sysvipc-345.patch"
+          echo "RESULT: SYSVIPC_KABI_OK"
+          else
           if ! patch -p1 --forward < "$PATCH_FILE"; then
             echo "::warning::SYSVIPC kABI 补丁应用失败，可能已应用或上下文不匹配"
+          fi
           fi
 
           # 5.10 及以下还需要 POSIX_MQUEUE 的 kABI 修复
@@ -1094,7 +1161,7 @@ jobs:
           echo "自动选择 NTSync 补丁: ${NTSYNC_PATCH}.patch"
           PATCH_DIR=$(mktemp -d)
           trap 'rm -rf "$PATCH_DIR"' EXIT
-          PATCH_URL="https://raw.githubusercontent.com/Goldzxcbug/Droidspaces_Kernel_patch/refs/heads/main/NTsync"
+          PATCH_URL="https://raw.githubusercontent.com/Goldzxcbug/Droidspaces_Kernel_patch/dc0f76bedd790b7738e5695509297ee71ca4a2c2/NTsync"
 
           ntsync_complete() {
             local root="$1" symbol
@@ -1165,6 +1232,145 @@ jobs:
           echo "已启用 CONFIG_NTSYNC=y"
 
           echo "=== NTSync 补丁与配置注入完成 ==="
+
+      - name: 按参考构建设置 NTSync 9 秒延迟
+        if: inputs.droidspaces == '345' && inputs.kernel_version == '6.6' && inputs.sub_level == '118' && inputs.droidspaces_ntsync
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('drivers/misc/ntsync.c')
+          text = p.read_text()
+          old, new = 'msecs_to_jiffies(2000)', 'msecs_to_jiffies(9000)'
+          if text.count(new) == 1 and old not in text:
+              print('NTSync 已使用 9 秒延迟')
+          else:
+              assert text.count(old) == 1, 'NTSync 延迟上下文已变化，停止核对'
+              p.write_text(text.replace(old, new, 1))
+          print('RESULT: NTSYNC_DELAY_9000')
+          PY
+
+      - name: Droidspaces 全绿补全 + kABI 门禁
+        if: inputs.droidspaces == '345' && inputs.kernel_version == '6.6' && inputs.sub_level == '118'
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import difflib, os
+          from pathlib import Path
+          baseline = Path(os.environ['DEFCONFIG'] + '.orig')
+          assert baseline.is_file(), f'缺少 cgroup 冻结基线: {baseline}'
+          baseline_text = baseline.read_text()
+          def config_state(name):
+              values = []
+              for line in baseline_text.splitlines():
+                  if line == f'{name}=y' or line == f'{name}=m':
+                      values.append(line.rsplit('=', 1)[1])
+                  elif line == f'# {name} is not set':
+                      values.append('n')
+              return values[-1] if values else 'n'
+          frozen = {name: config_state(name) for name in ('CONFIG_CFS_BANDWIDTH', 'CONFIG_CGROUP_PIDS')}
+          assert all(value not in ('y', 'm') for value in frozen.values()), (
+              'Gold cgroup kABI 补丁要求冻结基线中 CFS_BANDWIDTH/CGROUP_PIDS 为 n，'
+              f'实际为 {frozen}'
+          )
+          Path(os.environ['REPORT_DIR'], 'cgroup-frozen-baseline.txt').write_text(
+              '\n'.join(f'{name}={value}' for name, value in frozen.items()) + '\n'
+          )
+          patch = (Path(os.environ['GOLD_PATCHES']) / 'cgroup_limits/'
+                   'fix_cgroup_limits_kabi_6.6.89.patch').read_text()
+          marker = 'diff --git a/include/linux/cgroup.h b/include/linux/cgroup.h\n'
+          assert patch.count(marker) == 1
+          p = Path('include/linux/cgroup-defs.h')
+          old = p.read_text()
+          enum = ('enum cgroup_subsys_id {\n#include <linux/cgroup_subsys.h>\n'
+                  '\tCGROUP_SUBSYS_COUNT,\n};\n#undef SUBSYS\n')
+          assert old.count(enum) == 1 and 'CGROUP_SUBSYS_KABI' not in old
+          # 6.6.118 在 enum 前增加了 backport padding 宏，保留它们，仅重定位原补丁。
+          replacement = ('#define CGROUP_SUBSYS_KABI\n' + enum.replace(
+              '};\n#undef SUBSYS\n', '};\n#undef CGROUP_SUBSYS_KABI\n#undef SUBSYS\n') + '\n'
+              '/* Keep the frozen subsystem IDs; PIDS uses private tail storage. */\n'
+              '#ifdef CONFIG_CGROUP_PIDS\nenum { pids_cgrp_id = CGROUP_SUBSYS_COUNT };\n'
+              '#define CGROUP_SUBSYS_COUNT_ACTIVE (CGROUP_SUBSYS_COUNT + 1)\n#else\n'
+              '#define CGROUP_SUBSYS_COUNT_ACTIVE CGROUP_SUBSYS_COUNT\n#endif\n')
+          new = old.replace(enum, replacement, 1)
+          first = ''.join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                             'a/include/linux/cgroup-defs.h', 'b/include/linux/cgroup-defs.h'))
+          remainder = marker + patch.split(marker, 1)[1]
+          (Path(os.environ['REPORT_DIR']) / 'cgroup-limits-6.6.118.patch').write_text(first + remainder)
+          PY
+          git apply --check "$REPORT_DIR/cgroup-limits-6.6.118.patch"
+          git apply "$REPORT_DIR/cgroup-limits-6.6.118.patch"
+          echo "RESULT: CGROUP_KABI_OK"
+
+      - name: 保持 fnOS Btrfs 异步 IO 的 GKI 布局
+        if: inputs.use_fnos
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import difflib, os
+          from pathlib import Path
+          def once(text, old, new):
+              assert text.count(old) == 1, f'Btrfs source anchor changed: {old!r}'
+              return text.replace(old, new, 1)
+          h = Path('block/blk-cgroup.h')
+          c = Path('block/blk-cgroup.c')
+          before_h, before_c = h.read_text(), c.read_text()
+          fields = ('#ifdef CONFIG_BLK_CGROUP_PUNT_BIO\n'
+                    '\tspinlock_t\t\t\tasync_bio_lock;\n'
+                    '\tstruct bio_list\t\t\tasync_bios;\n#endif\n')
+          after_h = once(before_h, fields, '')
+          assert 'async_bio_lock' not in after_h and 'async_bios' not in after_h
+          helper = '''#ifdef CONFIG_BLK_CGROUP_PUNT_BIO
+          /* The public blkcg_gq layout stays frozen; private IO state shares its allocation. */
+          struct blkg_async_bio {
+          \tspinlock_t async_bio_lock;
+          \tstruct bio_list async_bios;
+          };
+          static inline struct blkg_async_bio *blkg_async_bio(struct blkcg_gq *blkg)
+          {
+          \tBUILD_BUG_ON(__alignof__(struct blkg_async_bio) > __alignof__(struct blkcg_gq));
+          \treturn (struct blkg_async_bio *)(blkg + 1);
+          }
+          #endif
+
+          '''
+          anchor = 'static void __blkcg_rstat_flush(struct blkcg *blkcg, int cpu);\n'
+          after_c = once(before_c, '#include <linux/part_stat.h>\n',
+                         '#include <linux/part_stat.h>\n#include <linux/build_bug.h>\n')
+          after_c = once(after_c, anchor, helper + anchor)
+          for field in ('async_bio_lock', 'async_bios'):
+              assert after_c.count('&blkg->' + field) == 5
+              after_c = after_c.replace('&blkg->' + field, '&blkg_async_bio(blkg)->' + field)
+              assert 'blkg->' + field not in after_c
+          alloc_old = ('\tstruct blkcg_gq *blkg;\n\tint i, cpu;\n\n'
+                       '\t/* alloc and init base part */\n'
+                       '\tblkg = kzalloc_node(sizeof(*blkg), gfp_mask, disk->queue->node);\n')
+          alloc_new = ('\tstruct blkcg_gq *blkg;\n\tsize_t alloc_size = sizeof(*blkg);\n\tint i, cpu;\n\n'
+                       '#ifdef CONFIG_BLK_CGROUP_PUNT_BIO\n'
+                       '\talloc_size += sizeof(struct blkg_async_bio);\n#endif\n'
+                       '\t/* The punt state is released with the original allocation. */\n'
+                       '\tblkg = kzalloc_node(alloc_size, gfp_mask, disk->queue->node);\n')
+          after_c = once(after_c, alloc_old, alloc_new)
+          for anchor in ('INIT_WORK(&blkg->async_bio_work, blkg_async_bio_workfn);',
+                         'queue_work(blkcg_punt_bio_wq, &blkg->async_bio_work);',
+                         'INIT_WORK(&blkg->free_work, blkg_free_workfn);',
+                         'new_blkg = blkg_alloc(&blkcg_root, disk, GFP_KERNEL);',
+                         'q->root_blkg = blkg;'):
+              assert after_c.count(anchor) == 1, anchor
+          assert before_c.count('kfree(blkg);') == after_c.count('kfree(blkg);')
+          assert before_c.count('submit_bio(bio);') == after_c.count('submit_bio(bio);')
+          assert before_h.count('ANDROID_OEM_DATA(1);') == after_h.count('ANDROID_OEM_DATA(1);')
+          patch = ''
+          for path, old, new in ((h, before_h, after_h), (c, before_c, after_c)):
+              patch += ''.join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                                   'a/' + str(path), 'b/' + str(path)))
+          (Path(os.environ['REPORT_DIR']) / 'btrfs-blkcg-private-tail.patch').write_text(patch)
+          PY
+          git apply --check "$REPORT_DIR/btrfs-blkcg-private-tail.patch"
+          git apply "$REPORT_DIR/btrfs-blkcg-private-tail.patch"
 
       - name: 应用 Unicode 绕过修复
         if: inputs.enable_susfs
@@ -1570,6 +1776,98 @@ jobs:
             echo "已导出 SUSFS 配置片段: $(wc -l < "$GITHUB_WORKSPACE/susfs-patch/susfs.config") 行"
           fi
 
+      - name: 补全 Droidspaces 与 fnOS 的实际构建配置
+        if: inputs.droidspaces == '345' && inputs.kernel_version == '6.6' && inputs.sub_level == '118'
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        env:
+          USE_FNOS: ${{ inputs.use_fnos }}
+          USE_NTSYNC: ${{ inputs.droidspaces_ntsync }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          root = Path('.')
+          defconfig = Path(os.environ['DEFCONFIG'])
+          report = Path(os.environ['REPORT_DIR'])
+          report.mkdir(parents=True, exist_ok=True)
+          fnos = os.environ['USE_FNOS'] == 'true'
+          ntsync = os.environ['USE_NTSYNC'] == 'true'
+          # 这里仅管理容器配置；KSU/SUSFS、ZRAM、BBG、网络增强等仍由原版步骤处理。
+          enable = '''SYSCTL SYSVIPC POSIX_MQUEUE NAMESPACES UTS_NS IPC_NS PID_NS NET_NS USER_NS
+          SECCOMP SECCOMP_FILTER CGROUPS MEMCG CGROUP_SCHED FAIR_GROUP_SCHED CPUSETS
+          CGROUP_CPUACCT CGROUP_FREEZER CGROUP_BPF CFS_BANDWIDTH CGROUP_PIDS
+          DEVTMPFS UNIX98_PTYS PROC_FS SYSFS TMPFS TMPFS_XATTR TMPFS_POSIX_ACL
+          FHANDLE INOTIFY_USER FANOTIFY BLK_DEV_LOOP EXT4_FS EXT4_FS_POSIX_ACL
+          EXT4_FS_SECURITY FUSE_FS OVERLAY_FS NET INET IPV6 VETH BRIDGE BRIDGE_NETFILTER
+          MACVLAN TUN NETFILTER NETFILTER_ADVANCED NETFILTER_XTABLES NF_CONNTRACK NF_NAT
+          NF_CT_NETLINK IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES IPV6_MULTIPLE_TABLES
+          IP_NF_IPTABLES IP_NF_FILTER IP_NF_NAT IP_NF_MANGLE IP_NF_TARGET_MASQUERADE
+          IP6_NF_IPTABLES IP6_NF_FILTER IP6_NF_MANGLE IP6_NF_NAT IP6_NF_TARGET_MASQUERADE
+          NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_CONNTRACK NETFILTER_XT_MATCH_COMMENT
+          NETFILTER_XT_MATCH_MULTIPORT NETFILTER_XT_MATCH_STATE NETFILTER_XT_MATCH_RECENT
+          NETFILTER_XT_MATCH_LIMIT NETFILTER_XT_MATCH_HASHLIMIT NETFILTER_XT_MATCH_MARK
+          NETFILTER_XT_TARGET_MASQUERADE NETFILTER_XT_TARGET_TCPMSS NETFILTER_XT_TARGET_LOG
+          NETFILTER_XT_TARGET_MARK NETFILTER_XT_TARGET_CONNMARK IP_NF_TARGET_REJECT
+          IP6_NF_TARGET_REJECT IP_SET IP_SET_HASH_IP IP_SET_HASH_NET NETFILTER_XT_SET
+          IKCONFIG IKCONFIG_PROC MODULES MODVERSIONS ARM64_4K_PAGES'''.split()
+          required = {'CONFIG_' + key: 'y' for key in enable}
+          required.update({'CONFIG_NF_TABLES': 'n', 'CONFIG_LOCALVERSION_AUTO': 'n',
+                           'CONFIG_LOCALVERSION': '"-mizzhuo"'})
+          if ntsync:
+              required['CONFIG_NTSYNC'] = 'y'
+          if fnos:
+              # 指定的七项必须全部内建，并逐项检查最终生效的 .config。
+              required.update({
+                  'CONFIG_MD': 'y',
+                  'CONFIG_BLK_DEV_MD': 'y',
+                  'CONFIG_MD_LINEAR': 'y',
+                  'CONFIG_MD_RAID0': 'y',
+                  'CONFIG_MD_RAID1': 'y',
+                  'CONFIG_MD_RAID10': 'y',
+                  'CONFIG_MD_RAID456': 'y',
+              })
+              for key in '''BLOCK BLK_DEV_DM DM_CRYPT DM_SNAPSHOT DM_MIRROR DM_THIN_PROVISIONING
+              DM_CACHE DM_CACHE_SMQ BTRFS_FS BTRFS_FS_POSIX_ACL NETWORK_FILESYSTEMS
+              NFS_FS NFS_V3 NFS_V3_ACL NFS_V4 NFS_V4_1 NFS_V4_2 NFSD NFSD_V3_ACL NFSD_V4
+              CIFS CIFS_XATTR CIFS_UPCALL CIFS_DFS_UPCALL USB_STORAGE USB_UAS'''.split():
+                  required['CONFIG_' + key] = 'y'
+              for key in '''MD_AUTODETECT BTRFS_DEBUG BTRFS_ASSERT BTRFS_FS_RUN_SANITY_TESTS
+              BTRFS_FS_REF_VERIFY CIFS_ALLOW_INSECURE_LEGACY CIFS_POSIX CIFS_DEBUG CIFS_DEBUG2
+              CIFS_DEBUG_DUMP_KEYS CIFS_SMB_DIRECT CIFS_FSCACHE NFSD_V4_SECURITY_LABEL'''.split():
+                  required['CONFIG_' + key] = 'n'
+
+          declarations = set()
+          for path in root.rglob('Kconfig*'):
+              if path.is_file():
+                  declarations.update(re.findall(r'^\s*(?:menuconfig|config)\s+(\w+)\s*$',
+                                                 path.read_text(errors='replace'), re.M))
+          unknown = [key for key in required if key.removeprefix('CONFIG_') not in declarations]
+          assert not unknown, f'容器配置符号在当前源码中不存在: {unknown}'
+          # 不把原版的模块选项改成内建；原版 use_zram 等步骤仍按其独立开关执行。
+          original = Path(str(defconfig) + '.orig').read_text()
+          stock_modules = set(re.findall(r'^(CONFIG_\w+)=m$', original, re.M))
+          conflicts = [key for key in stock_modules if key in required and required[key] != 'm']
+          assert not conflicts, f'容器配置会改动原始 GKI 模块: {conflicts}'
+          text = defconfig.read_text()
+          kept = []
+          for line in text.splitlines():
+              match = re.fullmatch(r'(CONFIG_\w+)=.*|# (CONFIG_\w+) is not set', line)
+              if match and (match[1] or match[2]) in required:
+                  continue
+              kept.append(line)
+          lines = ''.join(f'{key}={value}\n' if value != 'n' else f'# {key} is not set\n'
+                          for key, value in sorted(required.items()))
+          defconfig.write_text('\n'.join(kept).rstrip() + '\n' + lines)
+          (report / 'required-config.json').write_text(json.dumps(required, indent=2) + '\n')
+          (report / 'droidspaces-fnos.config').write_text(lines)
+          print(f'已写入 {len(required)} 项容器配置；fnOS={fnos}, NTSync={ntsync}')
+          print('保留原版 Root / ZRAM / BBG / NoMount / 网络增强选择；容器防火墙使用 iptables-legacy。')
+          PY
+          git diff --check
+          git diff --binary > "$REPORT_DIR/kernel-container-changes.patch"
+
       - name: 配置内核名称
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
@@ -1591,7 +1889,8 @@ jobs:
             sed -i "/stable_scmversion_cmd/s/-maybe-dirty//g" ./build/kernel/kleaf/impl/stamp.bzl
           fi
 
-          VERSION_INPUT=$(echo "${{ inputs.version }}" | tr -d '[:space:]')
+          # 按用户要求固定后缀；保留原版输入及其它兼容处理。
+          VERSION_INPUT="-mizzhuo"
           if [ -n "$VERSION_INPUT" ]; then
             CLEAN_VERSION=$(echo "$VERSION_INPUT" | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+//')
             perl -i -0777 -pe 's/(.*)echo "\$\{KERNELVERSION\}\$\{file_localversion\}\$\{config_localversion\}\$\{LOCALVERSION\}\$\{scm_version\}"/$1echo "\$\{KERNELVERSION\}'"${CLEAN_VERSION}"'"/s' ./common/scripts/setlocalversion 2>/dev/null || true
@@ -1663,6 +1962,37 @@ jobs:
             fi
           fi
 
+      - name: 准备供编译重试复用的配置片段
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT"
+          if [ ! -f build/build.sh ]; then
+            # 在 retry 外生成一次；超时重试时继续复用，不用已还原的 defconfig 覆盖它。
+            python3 - <<'PY'
+          import os, re, shutil
+          from pathlib import Path
+          current = Path(os.environ['DEFCONFIG'])
+          original = Path(str(current) + '.orig')
+          def values(path):
+              result = {}
+              for line in path.read_text().splitlines():
+                  match = re.fullmatch(r'(CONFIG_\w+)=(.*)', line)
+                  off = re.fullmatch(r'# (CONFIG_\w+) is not set', line)
+                  if match: result[match[1]] = match[2]
+                  elif off: result[off[1]] = 'n'
+              return result
+          old, new = values(original), values(current)
+          fragment = Path('common/arch/arm64/configs/ksu.fragment')
+          changes = {key: value for key, value in new.items() if old.get(key) != value}
+          fragment.write_text(''.join(f'{key}={value}\n' if value != 'n' else f'# {key} is not set\n'
+                                      for key, value in sorted(changes.items())))
+          shutil.copy2(current, Path(os.environ['REPORT_DIR']) / 'requested-defconfig')
+          shutil.copy2(fragment, Path(os.environ['REPORT_DIR']) / 'ksu.fragment')
+          shutil.copy2(original, current)
+          print(f'已固定配置片段: {len(changes)} 项，供所有重试复用')
+          PY
+          fi
+
       - name: 编译内核
         id: compile_kernel
         uses: nick-fields/retry@v4
@@ -1706,8 +2036,7 @@ jobs:
               else
                 # 提取 gki_defconfig 修改到 fragment，避免 bazel trim 检查失败
                 FRAG="common/arch/arm64/configs/ksu.fragment"
-                diff "$DEFCONFIG.orig" "$DEFCONFIG" | grep '^>' | sed 's/^> //; s/^[[:space:]]*//' > "$FRAG" || true
-                cp "$DEFCONFIG.orig" "$DEFCONFIG"
+                test -f "$FRAG" || { echo "::error::缺少已准备的配置片段"; exit 1; }
                 echo "=== KSU Fragment 内容 ==="
                 cat "$FRAG"
                 echo "========================="
@@ -1735,11 +2064,73 @@ jobs:
             } >> "$LOG_FILE"
             exit "$BUILD_STATUS"
 
+      - name: 校验最终内核配置、名称和自定义构建时间
+        id: final_gate
+        if: inputs.droidspaces == '345' && inputs.kernel_version == '6.6' && inputs.sub_level == '118'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        env:
+          KSU_MODE: ${{ inputs.ksu_mode }}
+          ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, shutil
+          from pathlib import Path
+
+          root = Path(os.environ['KERNEL_ROOT'])
+          report = Path(os.environ['REPORT_DIR'])
+          out = root / 'bazel-bin/common/kernel_aarch64'
+          config = out / '.config'
+          assert config.is_file(), f'缺少本次明确构建目标的实际配置: {config}'
+          values = {}
+          for line in config.read_text().splitlines():
+              on = re.fullmatch(r'(CONFIG_\w+)=(.*)', line)
+              off = re.fullmatch(r'# (CONFIG_\w+) is not set', line)
+              if on:
+                  values[on[1]] = on[2]
+              elif off:
+                  values[off[1]] = 'n'
+          required = json.loads((report / 'required-config.json').read_text())
+          if os.environ['KSU_MODE'] == '禁用KSU':
+              required['CONFIG_KSU'] = 'n'
+          else:
+              required['CONFIG_KSU'] = 'y'
+              if os.environ['ENABLE_SUSFS'] == 'true':
+                  required['CONFIG_KSU_SUSFS'] = 'y'
+          missing = [f'{key}: expected={value}, actual={values.get(key, "n")}'
+                     for key, value in required.items() if values.get(key, 'n') != value]
+          (report / 'config-check.txt').write_text('\n'.join(missing) + '\n' if missing
+                                                   else f'PASS: {len(required)} effective configuration values\n')
+          assert not missing, '实际内核配置未满足请求:\n' + '\n'.join(missing)
+          # 从实际源码与 Image 分别核对 release，不能用期望值代替实际构建结果。
+          makefile = (root / 'common/Makefile').read_text()
+          version = '.'.join(re.search(r'^' + key + r'\s*=\s*(\d+)\s*$', makefile, re.M)[1]
+                             for key in ('VERSION', 'PATCHLEVEL', 'SUBLEVEL'))
+          assert version == '6.6.118', f'最终源码版本不符: {version}'
+          expected = b'6.6.118-mizzhuo'
+          image = (out / 'Image').read_bytes()
+          banners = re.findall(rb'Linux version ([^\x00]+)', image)
+          assert banners, 'Image 中没有 Linux version 横幅'
+          assert all(banner.split()[0] == expected for banner in banners), banners
+          build_time = os.environ['KBUILD_BUILD_TIMESTAMP'].encode()
+          assert all(build_time in banner for banner in banners), '实际 Image 构建时间与原版 build_time 处理结果不一致'
+          (report / 'kernel.release').write_text(banners[0].split()[0].decode() + '\n')
+          (report / 'kernel-banner.txt').write_text(banners[0].decode(errors='replace') + '\n')
+          shutil.copy2(config, report / 'kernel.config')
+          assert (out / 'Module.symvers').is_file(), '缺少 Module.symvers'
+          shutil.copy2(out / 'Module.symvers', report / 'Module.symvers')
+          print('RESULT: FINAL_CONFIG_ALL_GREEN')
+          print('实际 release:', banners[0].split()[0].decode())
+          print('实际构建时间:', build_time.decode())
+          print('此检查验证请求配置与名称；不声称已完成小米原厂模块的二进制 ABI 或实机验证。')
+          PY
+
       - name: 整理编译失败日志
-        if: ${{ always() && steps.compile_kernel.outcome == 'failure' }}
+        if: ${{ always() && (steps.compile_kernel.outcome == 'failure' || steps.final_gate.outcome == 'failure') }}
         env:
           COMPILE_ATTEMPTS: ${{ steps.compile_kernel.outputs.total_attempts }}
           COMPILE_EXIT_CODE: ${{ steps.compile_kernel.outputs.exit_code }}
+          FINAL_GATE_OUTCOME: ${{ steps.final_gate.outcome }}
         run: |
           LOG_DIR="$GITHUB_WORKSPACE/build-logs"
           mkdir -p "$LOG_DIR"
@@ -1754,6 +2145,7 @@ jobs:
             echo "工作流地址: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "编译尝试次数: ${COMPILE_ATTEMPTS:-未知}"
             echo "最终退出码: ${COMPILE_EXIT_CODE:-未知}"
+            echo "最终门禁结果: ${FINAL_GATE_OUTCOME:-未执行}"
             echo "KSU 提交日期: ${KSU_LATEST_COMMIT_DATE:-未知}"
             echo "SUSFS 提交日期: ${SUSFS_LATEST_COMMIT_DATE:-未知}"
           } > "$LOG_DIR/summary.txt"
@@ -1764,7 +2156,7 @@ jobs:
           ccache -s > "$LOG_DIR/ccache-stats.txt" 2>&1 || true
 
       - name: 上传编译失败日志
-        if: ${{ always() && steps.compile_kernel.outcome == 'failure' }}
+        if: ${{ always() && (steps.compile_kernel.outcome == 'failure' || steps.final_gate.outcome == 'failure') }}
         uses: actions/upload-artifact@v6
         with:
           name: ${{ inputs.ksu_variant }}_kernel-${{ env.CONFIG }}-Build-Logs
@@ -1936,6 +2328,15 @@ jobs:
           path: |
             *AnyKernel3.zip
             *.img
+          compression-level: 9
+
+      - name: 上传容器配置和核验证据
+        if: always() && inputs.kernel_version == '6.6' && inputs.droidspaces == '345' && (inputs.artifact_upload_mode == '上传全部' || failure())
+        uses: actions/upload-artifact@v6
+        with:
+          name: Droidspaces-fnOS-${{ env.CONFIG }}
+          path: build-logs/droidspaces-fnos/
+          if-no-files-found: warn
           compression-level: 9
 
       - name: 上传补丁冲突文件
