@@ -1540,6 +1540,35 @@ jobs:
               echo "::error::BBRv3 补丁不存在: $BBR3_PATCH" >&2
               exit 1
             fi
+            # 只清理补丁 hunk 的新增行；保留上下文、行数和补丁应用失败检查。
+            # 上游 BBRv3 补丁中的行尾空白/空格后接 Tab 会使后面的 diff --check 退出。
+            python3 - "$BBR3_PATCH" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          cleaned = []
+          in_hunk = False
+          fixed = 0
+          for line in path.read_text().splitlines(keepends=True):
+              original = line
+              if line.startswith('diff --git '):
+                  in_hunk = False
+              elif line.startswith('@@ '):
+                  in_hunk = True
+              elif in_hunk and line.startswith('+'):
+                  newline = '\n' if line.endswith('\n') else ''
+                  body = line[1:].removesuffix('\n').rstrip(' \t')
+                  indent = re.match(r'[ \t]*', body)[0]
+                  if ' \t' in indent:
+                      columns = len(indent.expandtabs(8))
+                      body = '\t' * (columns // 8) + ' ' * (columns % 8) + body[len(indent):]
+                  line = '+' + body + newline
+              fixed += line != original
+              cleaned.append(line)
+          path.write_text(''.join(cleaned))
+          print(f'已清理 BBRv3 补丁 {fixed} 行新增空白问题')
+          PY
             echo "[*] 使用 BBRv3 补丁: $(basename "$BBR3_PATCH")"
             # 临时兼容：LTS 分支在 /* obsolete */ 前新增 tcp_min_rcvbuf（6.1.192 起），而上游尚无
             # 6.1 / 6.6 的 -lts 补丁，月度补丁的 sysctl_net_ipv4.c hunk 会被拒。打补丁前临时移走
@@ -1817,6 +1846,7 @@ jobs:
                            'CONFIG_LOCALVERSION': '"-mizzhuo"'})
           if ntsync:
               required['CONFIG_NTSYNC'] = 'y'
+          implicit_off = set()
           if fnos:
               # 指定的七项必须全部内建，并逐项检查最终生效的 .config。
               required.update({
@@ -1837,6 +1867,11 @@ jobs:
               BTRFS_FS_REF_VERIFY CIFS_ALLOW_INSECURE_LEGACY CIFS_POSIX CIFS_DEBUG CIFS_DEBUG2
               CIFS_DEBUG_DUMP_KEYS CIFS_SMB_DIRECT CIFS_FSCACHE NFSD_V4_SECURITY_LABEL'''.split():
                   required['CONFIG_' + key] = 'n'
+              # 这五项默认关闭；前三项的父依赖也已在上面显式关闭。
+              # Kconfig 会省略不可见的 n 子项，旧 Kleaf 却要求片段行在 .config 中原样存在。
+              # 只省略输入行，required 仍保留 n，由最终门禁按 absent=n 验证实际结果。
+              implicit_off = {'CONFIG_' + key for key in '''CIFS_POSIX CIFS_DEBUG2
+                              CIFS_DEBUG_DUMP_KEYS CIFS_SMB_DIRECT CIFS_FSCACHE'''.split()}
 
           declarations = set()
           for path in root.rglob('Kconfig*'):
@@ -1858,11 +1893,11 @@ jobs:
                   continue
               kept.append(line)
           lines = ''.join(f'{key}={value}\n' if value != 'n' else f'# {key} is not set\n'
-                          for key, value in sorted(required.items()))
+                          for key, value in sorted(required.items()) if key not in implicit_off)
           defconfig.write_text('\n'.join(kept).rstrip() + '\n' + lines)
           (report / 'required-config.json').write_text(json.dumps(required, indent=2) + '\n')
           (report / 'droidspaces-fnos.config').write_text(lines)
-          print(f'已写入 {len(required)} 项容器配置；fnOS={fnos}, NTSync={ntsync}')
+          print(f'已声明 {len(required)} 项容器要求，写入 {len(required) - len(implicit_off)} 项显式配置；fnOS={fnos}, NTSync={ntsync}')
           print('保留原版 Root / ZRAM / BBG / NoMount / 网络增强选择；容器防火墙使用 iptables-legacy。')
           PY
           git diff --check
