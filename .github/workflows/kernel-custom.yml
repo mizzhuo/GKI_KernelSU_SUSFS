@@ -1,3 +1,6 @@
+# 配套替换原 kernel-custom.yml；保留所有原始自定义输入与版本解析/管理器下载流程。
+# 开关默认值按用户提供的 run 41984111757 构建摘要核对，保留原自定义输入。
+# 后缀固定为 -mizzhuo；构建日期改为 2027-07-06，沿用摘要中的 08:00:00 UTC。
 name: Android 内核构建-自定义
 
 permissions:
@@ -18,7 +21,7 @@ on:
           - "6.1"
           - "6.6"
           - "6.12"
-        default: "5.10"
+        default: "6.6"
       kernelsu_variant:
         description: "KernelSU 变体"
         required: true
@@ -30,7 +33,7 @@ on:
           - SukiSU(40726)
           - SukiSU(40548)
           - BakaSU
-        default: BakaSU
+        default: Official
       ksu_mode:
         description: "KernelSU / SUSFS 模式"
         required: true
@@ -39,7 +42,7 @@ on:
           - 关闭
           - 禁用SUSFS
           - 禁用KSU
-        default: 关闭
+        default: 禁用KSU
       use_kpm:
         description: "KPM 功能（patched 尚不支持）"
         required: true
@@ -58,7 +61,7 @@ on:
           - "678"
           - "123"
           - "345"
-        default: "off"
+        default: "345"
       artifact_upload_mode:
         description: "构建产物上传模式"
         required: true
@@ -66,23 +69,24 @@ on:
         options:
           - "仅上传 AnyKernel3.zip"
           - "上传全部"
-        default: "仅上传 AnyKernel3.zip"
+        default: "上传全部"
 
       # ==================== 文本输入 ====================
       os_patch_level:
         description: "安全补丁级别 (如 2022-01, lts)"
         required: true
         type: string
-        default: "2022-01"
+        default: "2026-01"
       version:
-        description: "自定义版本名 (可选)"
+        description: "内核后缀（本适配版固定为 -mizzhuo）"
         required: false
         type: string
+        default: "-mizzhuo"
       build_time:
         description: "自定义构建时间 (可选，N或留空=当前UTC)"
         required: false
         type: string
-        default: "Sun Dec 01 08:10:00 UTC 2024"
+        default: "Tue Jul 06 08:00:00 UTC 2027"
 
       # ==================== 开关（默认关闭） ====================
       use_zram:
@@ -114,7 +118,7 @@ on:
         description: "应用 CVE-2026-43499 rtmutex 修复链"
         required: false
         type: boolean
-        default: false
+        default: true
       supp_op:
         description: "启用一加 8E 支持"
         required: false
@@ -124,7 +128,13 @@ on:
         description: "启用 Droidspaces 容器 NTSync 支持（需启用 Droidspaces）"
         required: false
         type: boolean
-        default: false
+        default: true
+
+      use_fnos:
+        description: "启用 fnOS ARM64 容器内核能力（6.6.118，MD RAID / Btrfs / LVM / NFS / CIFS）"
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   resolve-version:
@@ -228,6 +238,7 @@ jobs:
       droidspaces: ${{ inputs.droidspaces || 'off' }}
       droidspaces_ntsync: ${{ inputs.droidspaces_ntsync || false }}
       artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
+      use_fnos: ${{ inputs.use_fnos }}
 
   get-ksu-manager:
     uses: ./.github/workflows/get-manager.yml
