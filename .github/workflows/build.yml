@@ -2109,14 +2109,38 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, re, shutil
+          import json, os, re, shutil, subprocess
           from pathlib import Path
 
-          root = Path(os.environ['KERNEL_ROOT'])
+          root = Path(os.environ['KERNEL_ROOT']).resolve()
           report = Path(os.environ['REPORT_DIR'])
+          report.mkdir(parents=True, exist_ok=True)
           out = root / 'bazel-bin/common/kernel_aarch64'
-          config = out / '.config'
+          # .config 属于 kernel_aarch64_config 的 out_dir tree artifact，不是 Image 目录。
+          # 从刚构建的 dist 依赖图查询，保留 fragment/LTO/trim 的实际配置转换。
+          bazel_flags = ['--config=fast', '--lto=thin']
+          fragment = root / 'common/arch/arm64/configs/ksu.fragment'
+          if fragment.is_file() and fragment.stat().st_size:
+              bazel_flags.append('--defconfig_fragment=//common:arch/arm64/configs/ksu.fragment')
+          query = 'filter("//common:kernel_aarch64_config$", deps(//common:kernel_aarch64_dist))'
+          result = subprocess.run([str(root / 'tools/bazel'), 'cquery', *bazel_flags,
+                                   '--output=files', query], cwd=root, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          (report / 'config-cquery.txt').write_text(result.stdout)
+          (report / 'config-cquery.stderr.txt').write_text(result.stderr)
+          assert result.returncode == 0, '查询本次构建配置产物失败:\n' + result.stderr
+          candidates = set()
+          for line in result.stdout.splitlines():
+              artifact = Path(line.strip())
+              if not artifact.is_absolute():
+                  artifact = root / artifact
+              if artifact.name == 'out_dir' and artifact.parent.name == 'kernel_aarch64_config':
+                  candidates.add(artifact / '.config')
+          assert len(candidates) == 1, f'本次 kernel_aarch64_config 产物不唯一或缺失: {result.stdout!r}'
+          config = candidates.pop()
           assert config.is_file(), f'缺少本次明确构建目标的实际配置: {config}'
+          (report / 'config-source.txt').write_text(str(config.resolve()) + '\n')
+          print('实际配置来源:', config)
           values = {}
           for line in config.read_text().splitlines():
               on = re.fullmatch(r'(CONFIG_\w+)=(.*)', line)
